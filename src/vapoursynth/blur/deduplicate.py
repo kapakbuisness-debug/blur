@@ -4,31 +4,30 @@ from vapoursynth import core
 import blur.interpolate
 import blur.utils as u
 
-cur_interp = None
+cur_joined = None
 dupe_last_good_idx = 0
 dupe_next_good_idx = 0
 duped_frames = 0
 
 
 def find_next_good_frame(clip, duplicate_index: int, threshold: float, max_frames: int):
-    duped_frame = clip[duplicate_index]
-    index = duplicate_index + 1
-    last_possible_index = len(clip) - 1  # for clarity (this shit always trips me up)
-
+    last = len(clip) - 1
     if max_frames:
-        max_permitted = duplicate_index + max_frames
-        if last_possible_index > max_permitted:
-            last_possible_index = max_permitted
+        last = min(last, duplicate_index + max_frames)
 
-    while index <= last_possible_index:
-        test_frame = clip[index]
-        diffclip = core.std.PlaneStats(test_frame, duped_frame)
+    if duplicate_index >= last:
+        return None
 
-        for frame_index2, frame2 in enumerate(diffclip.frames()):
-            if frame2.props["PlaneStatsDiff"] >= threshold:
-                return index
+    # one stats node against the duplicate, frames after it fetched a few ahead
+    diff = core.std.PlaneStats(clip, clip[duplicate_index] * len(clip))
+    ahead = min(core.num_threads, 4)
 
-        index += 1
+    for index, frame in enumerate(
+        diff[duplicate_index + 1 : last + 1].frames(prefetch=ahead, backlog=ahead),
+        start=duplicate_index + 1,
+    ):
+        if frame.props["PlaneStatsDiff"] >= threshold:
+            return index
 
     return None
 
@@ -88,69 +87,59 @@ def create_svp_interp(
 
 def get_interp(
     clip,
+    src,
     duplicate_index: int,
     threshold: float,
     max_frames: int,
     interp_creator,
     **kwargs,
 ):
-    global cur_interp, dupe_last_good_idx, dupe_next_good_idx, duped_frames
+    global cur_joined, dupe_last_good_idx, dupe_next_good_idx, duped_frames
 
-    dupe_last_good_idx = duplicate_index - 1
-    dupe_next_good_idx = find_next_good_frame(
-        clip, duplicate_index, threshold, max_frames
-    )
+    last_good = duplicate_index - 1
+    next_good = find_next_good_frame(clip, duplicate_index, threshold, max_frames)
 
-    if not dupe_next_good_idx:
-        cur_interp = None
+    if not next_good:
+        cur_joined = None
         return
 
-    duped_frames = dupe_next_good_idx - dupe_last_good_idx
+    dupe_last_good_idx = last_good
+    dupe_next_good_idx = next_good
+    duped_frames = next_good - last_good
 
     # generate fake clip which includes the two good frames. this will be used to interpolate between them.
     # todo: possibly including more frames will result in better results?
-    good_frames = clip[dupe_last_good_idx] + clip[dupe_next_good_idx]
+    good_frames = clip[last_good] + clip[next_good]
 
-    cur_interp = interp_creator(good_frames, duped_frames, **kwargs)
-    cur_interp = core.std.AssumeFPS(cur_interp, fpsnum=1, fpsden=1)
-
-
-def interpolate_dupes(
-    clip, frame_index: int, threshold: float, max_frames: int, interp_creator, **kwargs
-):
-    global cur_interp, dupe_last_good_idx, dupe_next_good_idx
-
-    clip1 = core.std.AssumeFPS(clip, fpsnum=1, fpsden=1)
-
-    if cur_interp is None:
-        # haven't interpolated yet
-        get_interp(clip1, frame_index, threshold, max_frames, interp_creator, **kwargs)
-
-    if cur_interp is None:
-        # interpolated but no dedupe solution. get out
-        return clip
+    interp = interp_creator(good_frames, duped_frames, **kwargs)
+    interp = core.std.AssumeFPS(interp, fpsnum=1, fpsden=1)
 
     # combine the good frames with the interpolated ones so that vapoursynth can use them by indexing
-    # (i hate how you have to do this, there might be nicer way idk)
-    good_before = core.std.Trim(clip1, first=0, last=dupe_last_good_idx)
-    good_after = core.std.Trim(clip1, first=dupe_next_good_idx)
+    # built once per run, every frame in the run indexes into it
+    good_before = core.std.Trim(clip, first=0, last=last_good)
+    good_after = core.std.Trim(clip, first=next_good)
 
-    joined = good_before + cur_interp + good_after
-
-    return core.std.AssumeFPS(joined, src=clip)
+    # assigned last so a concurrent reader never sees a half built run
+    cur_joined = core.std.AssumeFPS(good_before + interp + good_after, src=src)
 
 
 def create_frame_handler(video, threshold, max_frames, interp_creator, debug, **kwargs):
+    clip1 = core.std.AssumeFPS(video, fpsnum=1, fpsden=1)
+
     def handle_frames(n, f):
-        global cur_interp
+        global cur_joined
 
         if f.props["PlaneStatsDiff"] >= threshold or n == 0:
-            cur_interp = None
+            cur_joined = None
             return video
 
-        interp = interpolate_dupes(
-            video, n, threshold, max_frames, interp_creator, **kwargs
-        )
+        if cur_joined is None:
+            get_interp(clip1, video, n, threshold, max_frames, interp_creator, **kwargs)
+
+        interp = cur_joined
+        if interp is None:
+            # no good frame ahead, leave it as is
+            interp = video
 
         if debug:
             gap = duped_frames - 1

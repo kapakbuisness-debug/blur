@@ -136,6 +136,14 @@ def change_fps(clip, fpsnum, fpsden=1):  # this is just directly from havsfunc
 
     factor = (fpsnum / fpsden) * (clip.fps_den / clip.fps_num)
 
+    # exact integer decimation: plain frame select, no per-frame python or graph rebuilds
+    step = round(1 / factor)
+    out_len = math.floor(len(clip) * factor)
+    if step >= 1 and all(math.floor(n / factor) == n * step for n in range(out_len)):
+        out = clip if step == 1 else core.std.SelectEvery(clip, cycle=step, offsets=[0])
+        out = core.std.Trim(out, length=out_len)
+        return core.std.AssumeFPS(out, fpsnum=fpsnum, fpsden=fpsden)
+
     def frame_adjuster(n):
         real_n = math.floor(n / factor)
         one_frame_clip = clip[real_n] * (len(clip) + 100)

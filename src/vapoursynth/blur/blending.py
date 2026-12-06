@@ -71,13 +71,17 @@ def average(clip: vs.VideoNode, weights: list[float], divisor: float | None = No
 
     assert diameter % 2 == 1, "An odd number of weights is required."
 
-    clips = [get_offset_clip(offset) for offset in range(-radius, radius + 1)]
+    # zero weights add exactly 0, so dropping them saves frame fetches without changing output
+    keep = [i for i in range(diameter) if weights[i] != 0]
+    if not keep:
+        keep = [radius]
+    clips = [get_offset_clip(i - radius) for i in keep]
 
     expr = ""
-    for i in range(0, diameter):
-        expr += f"src{i} {weights[i]} * "
+    for j, i in enumerate(keep):
+        expr += f"src{j} {weights[i]} * "
 
-    expr += "+ " * (diameter - 1)
+    expr += "+ " * (len(keep) - 1)
     expr += f"{divisor} /" if divisor != 1 else ""
 
     return core.akarin.Expr(clips, expr)
